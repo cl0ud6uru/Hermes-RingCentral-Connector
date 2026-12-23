@@ -1,0 +1,36 @@
+# Private profile state and credentials
+.env
+.env.*
+.ringcentral*
+ringcentral.json
+config.yaml
+*.token
+*.secret
+*.key
+*.pem
+*.p12
+*.crt
+*.log
+*.db*
+*.sqlite*
+logs/
+alert-live/
+sessions/
+credentials/
+*.bak
+*.bundle
+
+# Python and development tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+*.egg-info/
+.idea/
+.vscode/
+.DS_Store

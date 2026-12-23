@@ -1,0 +1,10 @@
+name: ringcentral-connector
+label: RingCentral Connector
+kind: platform
+version: 0.6.1
+provides_hooks: [on_tool_start]
+description: RingCentral Team Messaging over outbound WebSockets, with verified DMs and native replies to private team mentions.
+requires_env:
+  - name: RINGCENTRAL_ALLOWED_USERS
+    description: Comma-separated numeric RingCentral person IDs authorized for DMs and team mentions
+    password: false
