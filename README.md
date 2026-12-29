@@ -10,7 +10,7 @@ Talk to [Hermes Agent](https://hermes-agent.nousresearch.com/docs) from RingCent
 - Routes supported command approvals to the requester's own verified DM. Team members never receive the approval prompt in the team.
 - Rejects detached sends, file delivery and ordinary slash commands. Suppresses duplicate inbound posts across gateway reconnects.
 
-This is a community plugin. It uses gateway interfaces tested with **Hermes Agent 1.0.8 on Linux**. Run the offline checks below before changing Hermes versions.
+This is a community plugin. It uses gateway interfaces tested with **Hermes Agent 1.1.2 on Linux**. Run the offline checks below before changing Hermes versions.
 
 ## Start with one DM
 
@@ -106,9 +106,17 @@ RINGCENTRAL_GROUP_ALLOWED_CHATS=502
 
 ## Tools and approvals
 
-The explicit `platform_toolsets.ringcentral` list must resolve exactly as written and be a subset of the profile's `api_server` toolsets. This is a permissions check; you do not need to start an API server. Check which MCP servers the profile automatically includes. Begin with only the read-only tools appropriate for the entire audience. Keep `approvals.mode: manual` when tools are enabled.
+The explicit `platform_toolsets.ringcentral` list must resolve exactly as written and be a subset of the profile's `api_server` toolsets. This is a permissions check; you do not need to start an API server. Check which MCP servers the profile automatically includes. Begin with only the read-only tools appropriate for the entire audience. Start with `approvals.mode: manual`. Version 0.7.1 also accepts `smart`, which lets Hermes review eligible actions automatically. This is a profile-wide setting, not a RingCentral-only switch. Keep explicit human approval rules for sensitive tools. The connector rejects other modes when tools are enabled.
 
-If a supported command needs confirmation, review the full command in the bot's DM. Reply there with `/approve CODE` to approve it once or `/deny CODE` to decline, using the code in that prompt. The original requester, DM, pending request and deadline must match. If the connector can't safely display the command or verify the recipient, it won't offer approval. Approval prompts are separate from the main reply.
+If a supported command needs confirmation, review the full command in the bot's DM. Choose one of these options:
+
+- **One pending request:** send `Y` to approve once or `N` to deny as a new DM. Lowercase works too. The message must be newer than the prompt. A standalone letter targets the only pending request, so check the latest prompt first.
+- **One or more requests:** use RingCentral's **Reply** on the exact approval message and type `Y` or `N`. A thread ID alone is not enough. If the client doesn't supply a parent ID, use the code instead.
+- **Fallback:** send `/approve CODE` or `/deny CODE` in the DM using the code from that prompt.
+
+The connector ignores standalone letters when there are no pending requests or more than one. Team messages cannot authorize a request. The bot edits the private prompt with the outcome and keeps waiting notices in the existing team reply.
+
+The original requester, DM, pending request and deadline must match. If the connector can't safely display the command or verify the recipient, it won't offer approval. Approval prompts are separate from the main reply.
 
 ## Optional: Adaptive Card alerts
 

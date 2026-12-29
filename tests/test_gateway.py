@@ -524,7 +524,7 @@ async def check():
             assert staff.calls.count(("GET", STAFF_CONVERSATION, None)) >= 5
             await check_threads(adapter, staff, tool_started)
             await check_turn_edits(adapter, staff, tool_started)
-            await check_approvals(adapter, staff)
+            await check_approvals(adapter, staff, tool_started)
         finally:
             await adapter.disconnect()
 
@@ -866,7 +866,7 @@ async def check_turn_edits(adapter, wire, tool_started):
     del adapter.on_processing_complete
 
 
-async def check_approvals(adapter, wire):
+async def check_approvals(adapter, wire, tool_started):
     import re
     from approval.gateway_wait import _await_gateway_decision
     from types import SimpleNamespace
@@ -881,6 +881,9 @@ async def check_approvals(adapter, wire):
 
     async def answer(event):
         assert not event.text.startswith("/"), "Approval command reached the agent"
+        assert event.text.lower() not in ("y", "n")
+        if event.message_id == "100":
+            await tool_started()
         preview = "printf [REDACTED]" if event.text == "masked" else command
         key = route if event.source.chat_type == "group" else f"agent:chat-test:ringcentral:dm:{STAFF_DM}"
         runner = TurnRunner.__new__(TurnRunner)
@@ -894,6 +897,10 @@ async def check_approvals(adapter, wire):
         # asyncio.to_thread carries the verified inbound context, like the gateway agent thread.
         decision = await asyncio.to_thread(_await_gateway_decision, key, notify,
                                            {"command": preview, "description": "Offline test"})
+        if event.message_id in ("110", "140"):
+            # A second command in the same denied/expired turn cannot re-prompt.
+            await asyncio.to_thread(_await_gateway_decision, key, notify,
+                                    {"command": "printf second", "description": "Offline retry"})
         decisions.put_nowait(decision.get("choice"))
         return None
 
@@ -910,6 +917,19 @@ async def check_approvals(adapter, wire):
             await asyncio.sleep(0.01)
         raise AssertionError("No private approval prompt")
 
+    def prompt_path(code):
+        return next(p for p, row in wire.posts_by_path.items()
+                    if p.startswith(STAFF_POSTS + "/") and f"/approve {code}" in row.get("text", ""))
+
+    async def check_closed(path, status):
+        for _ in range(100):
+            text = wire.posts_by_path[path]["text"]
+            if status in text:
+                assert command in text and not verbs.search(text)
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(status)
+
     with patch("approval.context.prompt_authority", return_value=authority):
         for idx, (verb, expected) in enumerate((("approve", "once"), ("deny", "deny"), ("approve", "once"))):
             start = len(wire.calls)
@@ -920,14 +940,40 @@ async def check_approvals(adapter, wire):
             else:
                 await wire.deliver(post(number, **origin))
             code = await latest_code(start)
+            turn = adapter._approvals[code].turn
+            path = prompt_path(code)
+            prompt = wire.posts_by_path[path]
+            assert command in prompt["text"] and "Y" in prompt["text"] and "N" in prompt["text"]
             await wire.deliver(
                 post(number + 1, text=f"/approve {code}"),  # teammate's DM
                 post(number + 2, **{**args, "text": f"{mention} /approve {code}"}),  # team
                 post(number + 3, groupId=STAFF_DM, creatorId=STAFF, text=f"/approve {code} always"),
             )
             assert decisions.empty()
-            await wire.deliver(post(number + 4, groupId=STAFF_DM, creatorId=STAFF, text=f"/{verb} {code}"))
+            if idx < 2:
+                async def reply(offset, parent, text, **extra):
+                    await wire.enqueue(post(number + offset, groupId=STAFF_DM, creatorId=STAFF, text=text),
+                                       post_details={"parentPostId": parent, "text": text, **extra})
+                    await wire.deliver()
+                await wire.enqueue(post(number + 300, text="Y"),
+                                   post_details={"parentPostId": prompt["id"], "text": "Y"})
+                await reply(301, None, "Y")
+                await reply(6, "99999", "Y")
+                await reply(7, None, "Y", threadId=prompt["id"])
+                original = prompt["text"]
+                prompt["text"] = "changed"
+                await reply(8, prompt["id"], "Y")
+                prompt["text"] = original
+                assert decisions.empty() and code in adapter._approvals
+                await reply(4, prompt["id"], "Y" if idx == 0 else "n", threadId="9002")
+            else:
+                await wire.deliver(post(number + 4, groupId=STAFF_DM, creatorId=STAFF, text=f"/{verb} {code}"))
             assert await asyncio.wait_for(decisions.get(), 3) == expected
+            await check_closed(path, "Approved once" if expected == "once" else "Denied")
+            assert turn.approval_stopped == (expected == "deny")
+            assert not any("printf second" in d["text"] for _, _, d in wire.writes(start))
+            if idx < 2:
+                await reply(9, prompt["id"], "Y")
             await wire.deliver(post(number + 5, groupId=STAFF_DM, creatorId=STAFF, text=f"/approve {code}"))
             assert any(path == STAFF_POSTS and "No matching" in data["text"]
                        for method, path, data in wire.calls[start:] if method == "POST")
@@ -935,19 +981,54 @@ async def check_approvals(adapter, wire):
                        for method, path, data in wire.calls[start:] if method == "POST" and path == AGENTS_POSTS)
             if idx < 2:
                 field, target = ("threadId", "9001") if idx == 0 else ("parentPostId", str(number))
-                assert any(path == AGENTS_POSTS and data.get(field) == target and "Waiting" in data["text"]
-                           for method, path, data in wire.calls[start:] if method == "POST")
+                team = [(m, p, d) for m, p, d in wire.writes(start) if p.startswith(AGENTS_POSTS)]
+                assert team[0][2].get(field) == target and sum(m == "POST" for m, _, _ in team) == 1
+                assert [m for m, _, d in team if "Waiting" in d["text"]] == ["PATCH" if idx == 0 else "POST"]
+                assert all(command not in d["text"] and code not in d["text"] for _, _, d in team)
                 assert all(not ({"threadId", "parentPostId"} & data.keys())
                            for method, path, data in wire.calls[start:] if method == "POST" and path == STAFF_POSTS)
+
+        # Bare decisions need one matching live DM prompt and strict provider ordering.
+        async def bare(ident, text, stamp, **details):
+            await wire.enqueue(post(ident, groupId=STAFF_DM, creatorId=STAFF, text=text),
+                               post_details=dict(text=text, creationTime=stamp, **details))
+            await wire.deliver()
+        earlier = '2026-12-29T03:00:00Z'
+        later = '2026-12-29T03:00:03Z'
+        await bare(3100,'Y',earlier)
+        for base, letter, expected in [(3110,'y','once'),(3130,'N','deny')]:
+            start = len(wire.calls)
+            await wire.deliver(post(base, **args))
+            key = await latest_code(start)
+            path = prompt_path(key)
+            wire.posts_by_path[path]['creationTime'] = '2026-12-29T03:00:02Z'
+            await bare(base+1,'Y',earlier)
+            await bare(base+2,'Y',later,lastModifiedTime='2026-12-29T03:00:04Z')
+            await bare(base+3,'Y',later,threadId='999')
+            from dataclasses import replace
+            adapter._approvals['TESTONLY'] = replace(adapter._approvals[key],request='second')
+            await bare(base+4,'Y',later)
+            del adapter._approvals['TESTONLY']
+            assert decisions.empty() and key in adapter._approvals
+            await bare(base+5,letter,later)
+            assert await asyncio.wait_for(decisions.get(),3) == expected
+            await check_closed(path,'Approved once' if expected == 'once' else 'Denied')
+            assert key not in adapter._approvals
 
         # Gate expiry must remove the code, even if the text remains visible in RingCentral.
         with patch("approval.context._get_approval_timeout", return_value=0.12):
             start = len(wire.calls)
             await wire.deliver(post(140, **args))
             expired = await latest_code(start)
+            turn = adapter._approvals[expired].turn
+            expired_path = prompt_path(expired)
+            await check_closed(expired_path, "Expired")
             assert await asyncio.wait_for(decisions.get(), 3) is None
             await wire.deliver(post(141, groupId=STAFF_DM, creatorId=STAFF, text=f"/approve {expired}"))
-            assert expired not in adapter._approvals
+            assert expired not in adapter._approvals and turn.approval_stopped
+            assert not any("printf second" in d["text"] or d["text"] in turn.timeout_notices
+                           for _, _, d in wire.writes(start))
+            assert sum(m == "POST" and p == AGENTS_POSTS for m, p, _ in wire.writes(start)) == 1
 
         # A redacted command stays blocked and must not fall back to a raw prompt.
         start = len(wire.calls)
@@ -991,7 +1072,7 @@ def main():
         (home / "config.yaml").write_text(
             f"plugins: {{enabled: [{PLUGIN}]}}\nplatforms: {{ringcentral: {{enabled: true}}}}\n"
             "platform_toolsets: {ringcentral: [web], api_server: [web, file]}\n"
-            "approvals: {mode: manual}\n"
+            "approvals: {mode: smart}\n"
         )
         (home / ".env").write_text(f"RINGCENTRAL_ALLOWED_USERS={USER},{STAFF},888\nRINGCENTRAL_GROUP_ALLOWED_CHATS={TEAM},{AGENTS_TEAM}\n")
         token = home / ".ringcentral-token"
@@ -1013,7 +1094,7 @@ def main():
                 asyncio.run(asyncio.wait_for(check(), timeout=30))
             finally:
                 flush_runtime_status()
-    print("PASS  Offline startup, DM and both teams, native mention replies, readable tables, queued thread isolation, single-post progress/final/reviews, late writes, lost ACK, refusal and replay handling, sender gates, reconnect, shutdown, and private one-time approvals")
+    print("PASS  Offline startup, DM and both teams, native mention replies, readable tables, queued thread isolation, single-post progress/final/reviews, late writes, lost ACK, refusal and replay handling, sender gates, reconnect, shutdown, and private standalone, threaded and coded approvals")
 
 
 if __name__ == "__main__":

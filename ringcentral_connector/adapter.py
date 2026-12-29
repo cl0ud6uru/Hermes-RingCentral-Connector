@@ -44,7 +44,10 @@ class _Approval:
     session: str
     request: str
     deadline: float
+    prompt: "_TurnPost"
+    turn: "_TurnPost"
     delivered: bool = False
+    choice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,9 @@ class _TurnPost:
     text: str = ""
     answer: str = ""
     review_until: float = 0
+    approval_stopped: bool = False
+    waiting: set = field(default_factory=set)
+    timeout_notices: set = field(default_factory=set)
 
     def in_scope(self):
         adapter, _, _ = self.origin
@@ -96,6 +102,8 @@ class _TurnPost:
 
     def rendered(self, answer=None):
         if answer is None:
+            if self.waiting:
+                return "Waiting for the requester’s approval in their DM."
             return "\n".join(label + "…" for label in self.labels.values())
         header = " · ".join(label.replace("Checking ", "Checked ", 1) for label in self.labels.values())
         combined = f"{header}\n\n{answer}"
@@ -286,8 +294,8 @@ def _check_tools():
     # grant to team chat, and shouldn't take the already-approved connector offline.
     if effective and not effective.issubset(_get_platform_tools(config, "api_server")):
         raise PolicyError("RingCentral toolsets must also be enabled on the API toolset list.")
-    if effective and (config.get("approvals") or {}).get("mode") != "manual":
-        raise PolicyError("RingCentral tool access requires manual approvals.")
+    if effective and (config.get("approvals") or {}).get("mode") not in ("manual", "smart"):
+        raise PolicyError("RingCentral tool access requires manual or smart approvals.")
 
 
 class RingCentralAdapter(BasePlatformAdapter):
@@ -301,6 +309,7 @@ class RingCentralAdapter(BasePlatformAdapter):
         self._person_names = OrderedDict()
         self._approval_dms = {self._routes.primary_user_id: self._routes.primary_dm_id}
         self._approvals = {}
+        self._prompt_edits = set()
         self._queued_tails = {}
         self._waiting_turns = set()
         self._session = self._ws = self._reader = None
@@ -338,7 +347,7 @@ class RingCentralAdapter(BasePlatformAdapter):
             self._mark_connected()
             self._reader = asyncio.create_task(self._listen())
             LOG.info("RingCentral: private DM verified and WebSocket subscription confirmed.")
-            LOG.info("RingCentral: single-post native team replies and table formatting enabled (0.6.1).")
+            LOG.info("RingCentral: single-post native team replies and table formatting enabled (0.7.1).")
             return True
         except asyncio.CancelledError:
             await self.disconnect()
@@ -362,7 +371,7 @@ class RingCentralAdapter(BasePlatformAdapter):
         reader, self._reader = self._reader, None
         ws, self._ws = self._ws, None
         session, self._session = self._session, None
-        waiting = tuple(self._waiting_turns)
+        waiting = tuple(self._waiting_turns | self._prompt_edits)
         self._queued_tails.clear()
         for task in waiting:
             task.cancel()
@@ -457,7 +466,7 @@ class RingCentralAdapter(BasePlatformAdapter):
             self._person_names.popitem(last=False)
         return name
 
-    async def _get_post_thread(self, chat, sender, post_id):
+    async def _get_post_thread(self, chat, sender, post_id, *, decision_text=None, decision_post=None):
         # PostAdded events don't consistently expose thread metadata. Read the exact
         # post in the authorized chat, not channel history or its message text.
         post = await asyncio.wait_for(rc.request(
@@ -466,6 +475,10 @@ class RingCentralAdapter(BasePlatformAdapter):
         if ((str(post.get("chatId")), str(post.get("creatorId")), str(post.get("id"))) != (chat, sender, post_id)
                 or post.get("type") != "TextMessage"):
             raise rc.CheckError("RingCentral could not verify the incoming post.")
+        if decision_text is not None and (post.get("text", "").strip() != decision_text or post.get("attachments")):
+            raise rc.CheckError("Approval reply did not match the incoming post.")
+        if decision_post is not None:
+            decision_post.update(post)
         parent, thread = post.get("parentPostId"), post.get("threadId")
         if ((parent is not None and (not rc.valid_id(parent) or str(parent) == post_id))
                 or (thread is not None and not rc.valid_id(thread))
@@ -595,6 +608,18 @@ class RingCentralAdapter(BasePlatformAdapter):
             return None
         return [block["text"] for block in body]
 
+    def _only_pending(self, dm, sender):
+        now = monotonic()
+        matches = [(key, r) for key, r in self._approvals.items()
+                   if (r.dm, r.sender) == (dm, sender) and now < r.deadline]
+        if len(matches) != 1:
+            return None
+        key, r = matches[0]
+        if (r.delivered and r.prompt.post_id and not r.turn.sealed and not r.turn.approval_stopped
+                and r.prompt.connection is self._session):
+            return key, r
+        return None
+
     async def _accept(self, meta, payload):
         body = rc.incoming_text(meta, payload, self._bot, self._subscription)
         if body is None:
@@ -615,22 +640,50 @@ class RingCentralAdapter(BasePlatformAdapter):
         if (not text or len(text) > 10000 or (text.startswith("/") and not decision)
                 or self._dedup.is_duplicate(post_id)):
             return
+        letter = text in ("Y", "y", "N", "n")
+        if in_team and letter:
+            return
+        candidate = self._only_pending(chat_id, sender) if letter else None
+        decision_post, standalone = {}, None
         if in_team and not await self._private_team_now(chat_id):
             return
         if not in_team and not await self._private_dm_now(chat_id, sender):
             return
+        native = letter
         thread, name = None, None
         if not decision:
             try:
-                thread = await self._get_post_thread(chat_id, sender, post_id)
+                thread = await self._get_post_thread(chat_id, sender, post_id,
+                                                     decision_text=text if native else None,
+                                                     decision_post=decision_post if native else None)
             except (rc.CheckError, asyncio.TimeoutError):
                 # Don't flatten a reply into the main chat if we can't verify its thread.
                 LOG.warning("RingCentral: skipped a post whose RingCentral reply route was unverified.")
                 return
             except Exception as exc:
-                LOG.warning("RingCentral: thread lookup failed (%s).", type(exc).__name__)
+                LOG.warning("RingCentral: RingCentral thread lookup failed (%s).", type(exc).__name__)
                 return
-            name = await self._person_name(sender)
+            if native:
+                # A thread ID alone is not proof of the exact parent. Never queue
+                # stale approval replies as agent instructions.
+                if thread is None:
+                    stamp = _post_time(decision_post)
+                    if (not candidate or not stamp or decision_post.get('isParent')
+                            or decision_post.get('threadId') is not None or decision_post.get('parentPostId') is not None
+                            or decision_post.get('lastModifiedTime') not in (None, decision_post['creationTime'])):
+                        return
+                    code, original = candidate
+                    standalone = (original, stamp)
+                elif thread.parent:
+                    code = next((key for key, r in self._approvals.items() if r.delivered
+                                 and (r.dm, r.sender, r.prompt.post_id) == (chat_id, sender, thread.parent)), None)
+                else:
+                    return
+                if not code:
+                    return
+                decision = (None, "approve" if text.upper() == "Y" else "deny", code)
+            else:
+                name = await self._person_name(sender)
         source = self.build_source(chat_id=chat_id, chat_type="group" if in_team else "dm", user_id=sender,
                                    user_name=name, message_id=post_id, chat_name=self._routes.teams.get(chat_id, "RingCentral DM"))
         if source.profile_route_rejected or source.profile not in (None, self._profile):
@@ -648,7 +701,7 @@ class RingCentralAdapter(BasePlatformAdapter):
         thread_context = _reply_thread.set(thread)
         try:
             if decision:
-                await self._answer_approval(chat_id, sender, decision[1], decision[2].upper())
+                await self._answer_approval(chat_id, sender, decision[1], decision[2].upper(), native=native, standalone=standalone)
                 return
             if not in_team:
                 self._approval_dms[sender] = chat_id
@@ -732,6 +785,9 @@ class RingCentralAdapter(BasePlatformAdapter):
         origin = _reply_adapter.get()
         if not origin or origin[:2] != (self, chat_id) or not request_id:
             return refused
+        turn = _tool_notice.get()
+        if not turn or turn.origin != origin or not turn.in_scope() or turn.sealed or turn.approval_stopped:
+            return refused
         sender = origin[2]
         in_team = chat_id in self._routes.teams
         dm = self._approval_dms.get(sender) if in_team else chat_id
@@ -742,7 +798,7 @@ class RingCentralAdapter(BasePlatformAdapter):
                             if p.get("request_id") == request_id), {})
             # The gateway snapshot may already be redacted. Refuse a masked or unsafe
             # preview, as well as one that the gateway's egress pass changed further.
-            reason = description or "Command safety checks require confirmation."
+            reason = description or "Flagged by Hermes command safety checks."
             if (authority.get("requester_id") != sender or authority.get("approvers_only")
                     or not command or pending.get("command") != command or len(command) > 3600
                     or any(unicodedata.category(c)[0] == "C" and c != "\n" for c in command)
@@ -751,7 +807,7 @@ class RingCentralAdapter(BasePlatformAdapter):
                 return refused
             reason = " ".join(reason.split())[:300]
             if "```" in reason or "![:" in reason or any(unicodedata.category(c)[0] == "C" for c in reason):
-                reason = "Command safety checks require confirmation."
+                reason = "Flagged by Hermes command safety checks."
             if sender not in _allowed_senders() or not dm:
                 await asyncio.wait_for(self.send(chat_id, "Approval unavailable here. Authorized staff can DM the bot first, then retry."), 4)
                 return refused
@@ -764,72 +820,138 @@ class RingCentralAdapter(BasePlatformAdapter):
             while code in self._approvals:
                 code = secrets.token_hex(4).upper()
             record = _Approval(sender, dm, chat_id, session_key, request_id,
-                               monotonic() + float(pending["timeout_s"]))
+                               monotonic() + float(pending["timeout_s"]),
+                               _TurnPost((self, dm, sender), None, turn.request_id, self._session), turn)
+            from gateway.platforms.base_exec_approval import format_approval_timed_out_notice
+            turn.timeout_notices.add(format_approval_timed_out_notice(pending["timeout_s"]))
             loop = asyncio.get_running_loop()
             self._approvals[code] = record
-            def remove():
+            def remove(reason):
                 if self._approvals.get(code) is record:
                     self._approvals.pop(code, None)
-            def settled(_reason):
+                turn.waiting.discard(request_id)
+                if reason == "timeout":
+                    turn.approval_stopped = True
+                if record.delivered and self._running and record.prompt.connection is self._session:
+                    task = loop.create_task(self._close_prompt(record, preview, reason))
+                    self._prompt_edits.add(task)
+                    task.add_done_callback(self._prompt_edits.discard)
+
+            def settled(reason):
+                if reason == "timeout":
+                    turn.approval_stopped = True  # before the waiting tool resumes
                 if not loop.is_closed():
-                    loop.call_soon_threadsafe(remove)
+                    loop.call_soon_threadsafe(remove, reason)
             if not observe_gateway_settle(session_key, request_id, settled):
                 self._approvals.pop(code, None)
                 return refused
-            text = (f"⚠️ The bot needs approval for one command{' from ' + self._routes.teams[chat_id] if in_team else ''}.\n"
-                    f"Why: {reason[:300]}\n\n```\n{command}\n```\n\n"
-                    f"Reply `/approve {code}` to run it once or `/deny {code}` to skip it. "
+            preview = (f"One command{' from ' + self._routes.teams[chat_id] if in_team else ''}.\n"
+                       f"Why: {reason}\n\n```\n{command}\n```")
+            text = (f"⚠️ Approval required. {preview}\n\n"
+                    "Send Y to run once or N to deny. If multiple requests are pending, use Reply on this exact message. "
+                    f"Or send `/approve {code}` or `/deny {code}` in this DM. "
                     "If you don’t reply before it expires, it won’t run.")
             async def send_private():
                 if in_team and (not self._team_sender_allowed(chat_id, sender) or not await self._private_team_now(chat_id)):
                     return refused
-                if not await self._approval_dm_now(dm, sender):
+                if not await self._approval_dm_now(dm, sender) or turn.sealed or turn.approval_stopped:
                     return refused
                 scope = _reply_adapter.set((self, dm, sender))
                 thread_scope = _reply_thread.set(None)
+                notice_scope = _tool_notice.set(record.prompt)
                 try:
-                    return await self.send(dm, text)
+                    return await self._write_reply(dm, text, turn=record.prompt)
                 finally:
+                    _tool_notice.reset(notice_scope)
                     _reply_thread.reset(thread_scope)
                     _reply_adapter.reset(scope)
             try:
                 delivery = await asyncio.wait_for(send_private(), 7)
-                if not delivery.success or self._approvals.get(code) is not record:
+                if not delivery.success:
+                    return refused
+                if (self._approvals.get(code) is not record or turn.approval_stopped
+                        or turn.sealed or monotonic() >= record.deadline):
+                    # Settlement can race a delayed POST receipt. Never arm it.
+                    expired = monotonic() >= record.deadline
+                    if expired:
+                        turn.approval_stopped = True
+                    await self._close_prompt(record, preview, "timeout" if expired else "session_closed")
                     return refused
                 restrict_gateway_approval_card_to_deny(session_key, request_id, False)
                 record.delivered = True
             finally:
-                if not record.delivered:
+                if not record.delivered and self._approvals.get(code) is record:
                     self._approvals.pop(code, None)
             if in_team:
-                with suppress(Exception):
-                    await asyncio.wait_for(self.send(chat_id, "Waiting for the requester’s approval in their DM."), 3)
+                turn.waiting.add(request_id)
+                task = loop.create_task(self._send_tool_notice(turn))
+                turn.pending.add(task)
+                task.add_done_callback(turn.pending.discard)
                 return SendResult(success=True)  # A DM post ID must never be used to edit the team chat.
             return delivery
         except Exception:
             LOG.warning("RingCentral: approval prompt could not be delivered safely.")
             return refused
 
-    async def _answer_approval(self, dm, sender, verb, code):
+    async def _close_prompt(self, record, preview, reason):
+        prompt = record.prompt
+        status = {"once": "Approved once.", "deny": "Denied."}.get(
+            record.choice, "Expired." if reason == "timeout" else "Approval closed.")
+        scope = _reply_adapter.set(prompt.origin)
+        thread = _reply_thread.set(None)
+        notice = _tool_notice.set(prompt)
+        try:
+            if prompt.post_id and prompt.in_scope() and await self._approval_dm_now(record.dm, record.sender):
+                # Non-final writes never fall back to creating a separate post.
+                result = await self._write_reply(record.dm, f"{status} {preview}", turn=prompt)
+                if not result.success:
+                    LOG.warning("RingCentral: approval edit unconfirmed.")
+        except Exception:
+            LOG.warning("RingCentral: approval edit failed.")
+        finally:
+            _tool_notice.reset(notice)
+            _reply_thread.reset(thread)
+            _reply_adapter.reset(scope)
+
+    async def _answer_approval(self, dm, sender, verb, code, *, native=False, standalone=None):
         from approval.gate import resolve_gateway_approval_card
         record = self._approvals.get(code)
         choice = "once" if verb == "approve" else "deny"
         count = 0
-        if record and record.delivered and (record.dm, record.sender) == (dm, sender):
+        if record and record.delivered and not record.turn.approval_stopped and (record.dm, record.sender) == (dm, sender):
             async def verify():
+                if native:
+                    prompt = record.prompt
+                    try:
+                        post = await rc.request(self._session, self._token, "GET",
+                                                f"/team-messaging/v1/chats/{dm}/posts/{prompt.post_id}",
+                                                "Verify approval prompt")
+                    except Exception:
+                        return False
+                    if standalone is not None:
+                        original, stamp = standalone
+                        created = _post_time(post)
+                        if original is not record or not created or stamp <= created:
+                            return False
+                    if not prompt.matches(post, prompt.post_id, prompt.text):
+                        return False
                 return ((record.origin not in self._routes.teams or (self._team_sender_allowed(record.origin, sender)
                         and await self._private_team_now(record.origin))) and await self._approval_dm_now(dm, sender))
             with suppress(asyncio.TimeoutError):
                 if (monotonic() < record.deadline and await asyncio.wait_for(verify(), 5)
-                        and self._approvals.get(code) is record and monotonic() < record.deadline):
+                        and self._approvals.get(code) is record and not record.turn.approval_stopped
+                        and (standalone is None or (self._only_pending(dm, sender) or (None,))[0] == code)
+                        and monotonic() < record.deadline):
                     count = resolve_gateway_approval_card(record.session, choice, record.request,
                                                            actor_id=sender, admitted=False, extra=self.config.extra)
-            if count or monotonic() >= record.deadline:
+            if count:
+                record.choice = choice
+                if choice == "deny":
+                    record.turn.approval_stopped = True
                 self._approvals.pop(code, None)
-        status = ({"once": "Approved once. The original request will continue.",
-                   "deny": "Denied. The command won’t run."}[choice]
-                  if count else "No matching pending approval for you in this DM.")
-        await self.send(dm, status)
+                return
+        if not native:
+            await self.send(dm, "No matching pending approval for you in this DM.")
 
     async def _process_message_in_task(self, event, session_key):
         # The next queued turn can be launched by a previous turn with a different
@@ -871,7 +993,7 @@ class RingCentralAdapter(BasePlatformAdapter):
             if state.sealed or not state.in_scope() or (state.started and not state.post_id):
                 return
             text = state.rendered()
-            if text == state.text:
+            if not text or text == state.text:
                 return
             state.started = True
             try:
@@ -944,6 +1066,8 @@ class RingCentralAdapter(BasePlatformAdapter):
         chat_id = str(chat_id)
         state = _tool_notice.get()
         scoped = state is not None and state.origin[:2] == (self, chat_id) and state.in_scope()
+        if scoped and metadata.get("_interim_send") and isinstance(content, str) and content in state.timeout_notices:
+            return SendResult(success=True)  # the private prompt owns timeout feedback
         if metadata.get("_interim_send") and isinstance(content, str) and content.startswith("💾 Self-improvement review:"):
             if not scoped:
                 return SendResult(success=False, error="No verified review origin.")
